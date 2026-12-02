@@ -294,7 +294,8 @@ pub fn categorize(
 
     dbg_log!("categorize: main={} main_oid={}", main_name, short_oid(main_oid));
 
-    // Phase 1: per-branch facts + the cheap categories (merged, gone).
+    // Phase 1: per-branch facts + the cheap categories (merged; gone is
+    // recorded here but applied last).
     let phase_t = Instant::now();
     let merged_set = if filter.merged {
         let set = batch_merged(main_name);
@@ -359,11 +360,13 @@ pub fn categorize(
             }
         }
 
-        if category.is_none() && filter.gone && upstream == UpstreamState::Gone {
+        // Gone is only a fallback: a gone branch may still be proven
+        // squashed or contained below, which says more.
+        let gone = (filter.gone && upstream == UpstreamState::Gone).then(|| {
             let display = upstream_display.as_deref().unwrap_or("upstream");
             dbg_log!("branch {name}: upstream {display} is gone");
-            category = Some((Category::Gone, format!("upstream {display} is gone")));
-        }
+            format!("upstream {display} is gone")
+        });
 
         let fallback = if category.is_none() && filter.squashed {
             fallback_tip(repo, &branch, remote)
@@ -378,10 +381,11 @@ pub fn categorize(
             age_days,
             fallback,
             category,
+            gone,
             content_note: None,
         });
     }
-    dbg_log!("phase 1 (merged/gone): {} branches in {:?}", infos.len(), phase_t.elapsed());
+    dbg_log!("phase 1 (merged): {} branches in {:?}", infos.len(), phase_t.elapsed());
 
     // Phase 2: squashed detection over whatever is still uncategorized.
     if filter.squashed {
@@ -413,6 +417,10 @@ pub fn categorize(
     let mut kept = Vec::new();
     for info in infos {
         let mut category = info.category;
+
+        if category.is_none() {
+            category = info.gone.map(|detail| (Category::Gone, detail));
+        }
 
         if category.is_none() && filter.abandoned {
             if info.age_days >= i64::from(filter.abandoned_days) {
@@ -502,6 +510,8 @@ struct BranchInfo {
     /// Remote/upstream tip to retry the squashed check against.
     fallback: Option<Oid>,
     category: Option<(Category, String)>,
+    /// Detail for the gone category, applied when nothing stronger matches.
+    gone: Option<String>,
     /// Why the content checks did not match, for the verbose kept list.
     content_note: Option<String>,
 }
