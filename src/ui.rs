@@ -93,6 +93,7 @@ fn color_category(cat: Category, s: &str) -> String {
         Category::Merged => s.green().to_string(),
         Category::Squashed => s.yellow().to_string(),
         Category::Contained => s.yellow().to_string(),
+        Category::Landed => s.cyan().to_string(),
         Category::Superseded => s.bright_yellow().to_string(),
         Category::Gone => s.red().to_string(),
         Category::Abandoned => s.magenta().to_string(),
@@ -142,6 +143,13 @@ pub fn candidates_json(candidates: &[Candidate]) -> Vec<serde_json::Value> {
                 "ahead": c.ahead,
                 "upstream": c.upstream.label(),
                 "worktree": c.worktree,
+                "evidence": c.evidence.as_ref().map(|e| serde_json::json!({
+                    "via": e.via.label(),
+                    "pr": e.chain.first(),
+                    "chain": e.chain,
+                    "branch": e.branch,
+                    "commit": e.commit.to_string(),
+                })),
             })
         })
         .collect()

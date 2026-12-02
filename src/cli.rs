@@ -23,6 +23,22 @@ pub struct Args {
     #[arg(long)]
     pub no_contained: bool,
 
+    /// Skip landed detection: work that reached main through another
+    /// branch or a merged pull request (cherry-picked, squashed together,
+    /// stacked PRs)
+    #[arg(long)]
+    pub no_landed: bool,
+
+    /// Don't ask GitHub (`gh pr list`) for merged pull requests during
+    /// landed detection; branches already proven locally still count
+    #[arg(long)]
+    pub no_github: bool,
+
+    /// How many of the most recently merged pull requests landed
+    /// detection reads from GitHub
+    #[arg(long, value_name = "PRS", default_value_t = 100)]
+    pub github_limit: u32,
+
     /// Also detect superseded branches: squash-merged, then edited on main.
     /// Heuristic, so opt-in: every file the branch has exists in main, at
     /// least --superseded-pct of its changed lines are in main, and the tip

@@ -1,5 +1,6 @@
 use crate::dbg_log;
 use crate::debug;
+use crate::landed::{self, Evidence, LandedCfg, LocalProof};
 use anyhow::{anyhow, bail, Context, Result};
 use git2::{BranchType, ErrorCode, Oid, Repository};
 use std::collections::{HashMap, HashSet};
@@ -13,16 +14,18 @@ pub enum Category {
     Merged,
     Squashed,
     Contained,
+    Landed,
     Superseded,
     Gone,
     Abandoned,
 }
 
 impl Category {
-    pub const ALL: [Category; 6] = [
+    pub const ALL: [Category; 7] = [
         Category::Merged,
         Category::Squashed,
         Category::Contained,
+        Category::Landed,
         Category::Superseded,
         Category::Gone,
         Category::Abandoned,
@@ -33,6 +36,7 @@ impl Category {
             Category::Merged => "merged",
             Category::Squashed => "squashed",
             Category::Contained => "contained",
+            Category::Landed => "landed",
             Category::Superseded => "superseded",
             Category::Gone => "gone",
             Category::Abandoned => "abandoned",
@@ -70,6 +74,8 @@ pub struct Candidate {
     pub ahead: Option<usize>,
     pub upstream: UpstreamState,
     pub worktree: Option<String>,
+    /// What proves a `landed` branch; None for every other category.
+    pub evidence: Option<Evidence>,
 }
 
 /// Branch names that are never offered for deletion.
@@ -123,6 +129,8 @@ pub struct Filter {
     pub squashed: bool,
     pub contained: bool,
     pub superseded: Option<SupersededCfg>,
+    /// Work that reached main through another branch or a merged PR.
+    pub landed: Option<LandedCfg>,
     pub gone: bool,
     pub abandoned: bool,
     pub abandoned_days: u32,
@@ -266,7 +274,7 @@ pub fn discover_repos(root: &Path, max_depth: usize) -> Vec<PathBuf> {
 /// The ref the content checks compare against: the remote-tracking main
 /// when it exists and contains local main (it is fresh after a fetch,
 /// while local main may lag), otherwise local main.
-fn content_base(repo: &Repository, main_name: &str, remote: &str, main_oid: Oid) -> (String, Oid) {
+pub(crate) fn content_base(repo: &Repository, main_name: &str, remote: &str, main_oid: Oid) -> (String, Oid) {
     let remote_ref = format!("refs/remotes/{remote}/{main_name}");
     if let Some(oid) = repo.find_reference(&remote_ref).ok().and_then(|r| r.target()) {
         if oid == main_oid || repo.graph_descendant_of(oid, main_oid).unwrap_or(false) {
@@ -382,6 +390,7 @@ pub fn categorize(
             fallback,
             category,
             gone,
+            evidence: None,
             content_note: None,
         });
     }
@@ -392,24 +401,34 @@ pub fn categorize(
         squashed_phase(repo, main_name, main_oid, &mut infos, filter.squash_scan_limit)?;
     }
 
-    // Phase 2b: content checks (squash-merged, then edited on main).
-    if filter.contained || filter.superseded.is_some() {
+    let (base_name, base_oid) = content_base(repo, main_name, remote, main_oid);
+    let mut probe = if filter.contained || filter.superseded.is_some() {
+        Some(ContentProbe::new(repo, base_name, base_oid)?)
+    } else {
+        None
+    };
+
+    // Phase 2b: contained (merging into main changes nothing).
+    if let Some(probe) = probe.as_mut() {
         let phase_t = Instant::now();
-        let (base_name, base_oid) = content_base(repo, main_name, remote, main_oid);
-        let mut probe = ContentProbe::new(repo, base_name, base_oid)?;
-        for info in infos.iter_mut().filter(|i| i.category.is_none()) {
-            match probe.judge(info.oid, info.age_days, filter) {
-                ContentVerdict::Hit(cat, detail) => {
-                    dbg_log!("branch {}: {} ({detail})", info.name, cat.label());
-                    info.category = Some((cat, detail));
-                }
-                ContentVerdict::Miss(note) => {
-                    dbg_log!("branch {}: content: {note}", info.name);
-                    info.content_note = Some(note);
-                }
-            }
-        }
-        dbg_log!("phase 2b (content): {:?}", phase_t.elapsed());
+        let only = Filter { superseded: None, ..filter };
+        content_pass(probe, &mut infos, only);
+        dbg_log!("phase 2b (contained): {:?}", phase_t.elapsed());
+    }
+
+    // Phase 2c: landed through another branch or a merged pull request.
+    if let Some(cfg) = filter.landed {
+        let phase_t = Instant::now();
+        landed_phase(repo, base_oid, remote, cfg, &mut infos);
+        dbg_log!("phase 2c (landed): {:?}", phase_t.elapsed());
+    }
+
+    // Phase 2d: superseded, the heuristic, over whatever is left.
+    if let (Some(probe), Some(_)) = (probe.as_mut(), filter.superseded) {
+        let phase_t = Instant::now();
+        let only = Filter { merged: false, contained: false, ..filter };
+        content_pass(probe, &mut infos, only);
+        dbg_log!("phase 2d (superseded): {:?}", phase_t.elapsed());
     }
 
     // Phase 3: abandoned + candidate assembly.
@@ -463,7 +482,11 @@ pub fn categorize(
         let ahead = match cat {
             Category::Merged => Some(0),
             Category::Squashed => None,
-            Category::Contained | Category::Superseded | Category::Gone | Category::Abandoned => {
+            Category::Contained
+            | Category::Landed
+            | Category::Superseded
+            | Category::Gone
+            | Category::Abandoned => {
                 let t = Instant::now();
                 let a = repo
                     .graph_ahead_behind(info.oid, main_oid)
@@ -491,6 +514,7 @@ pub fn categorize(
             age_days: info.age_days,
             ahead,
             upstream: info.upstream,
+            evidence: info.evidence,
         });
     }
 
@@ -512,8 +536,60 @@ struct BranchInfo {
     category: Option<(Category, String)>,
     /// Detail for the gone category, applied when nothing stronger matches.
     gone: Option<String>,
+    evidence: Option<Evidence>,
     /// Why the content checks did not match, for the verbose kept list.
     content_note: Option<String>,
+}
+
+/// Run the content probe over the uncategorized branches.
+fn content_pass(probe: &mut ContentProbe<'_>, infos: &mut [BranchInfo], filter: Filter) {
+    for info in infos.iter_mut().filter(|i| i.category.is_none()) {
+        match probe.judge(info.oid, info.age_days, filter) {
+            ContentVerdict::Hit(cat, detail) => {
+                dbg_log!("branch {}: {} ({detail})", info.name, cat.label());
+                info.category = Some((cat, detail));
+            }
+            ContentVerdict::Miss(note) => {
+                dbg_log!("branch {}: content: {note}", info.name);
+                info.content_note = Some(note);
+            }
+        }
+    }
+}
+
+/// Branches proven squashed or contained hold the work of others (an
+/// older tip of the same branch, an agent branch cherry-picked into it);
+/// merged pull requests, through `gh`, hold the rest.
+fn landed_phase(
+    repo: &Repository,
+    base_oid: Oid,
+    remote: &str,
+    cfg: LandedCfg,
+    infos: &mut [BranchInfo],
+) {
+    let local: Vec<LocalProof> = infos
+        .iter()
+        .filter_map(|i| match &i.category {
+            Some((cat @ (Category::Squashed | Category::Contained), _)) => Some(LocalProof {
+                name: i.name.clone(),
+                category: cat.label(),
+                tip: i.oid,
+            }),
+            _ => None,
+        })
+        .collect();
+    let open: Vec<usize> = (0..infos.len()).filter(|&i| infos[i].category.is_none()).collect();
+    if open.is_empty() {
+        return;
+    }
+    let targets: Vec<Oid> = open.iter().map(|&i| infos[i].oid).collect();
+    let ctx = landed::Ctx { repo, base_oid, remote, cfg };
+    for (i, hit) in open.into_iter().zip(landed::detect(&ctx, &targets, &local)) {
+        let Some((evidence, detail)) = hit else { continue };
+        dbg_log!("branch {}: landed ({detail})", infos[i].name);
+        infos[i].category = Some((Category::Landed, detail));
+        infos[i].evidence = Some(evidence);
+    }
 }
 
 pub enum ContentVerdict {
@@ -546,7 +622,7 @@ pub struct ContentProbe<'r> {
     base_tree: git2::Tree<'r>,
     /// Trimmed lines of each base file; None when the base lacks it.
     lines: HashMap<PathBuf, Option<HashSet<String>>>,
-    merge_tree_ok: bool,
+    merge: MergeTree,
 }
 
 #[derive(Default)]
@@ -576,7 +652,7 @@ impl<'r> ContentProbe<'r> {
             base_oid,
             base_tree,
             lines: HashMap::new(),
-            merge_tree_ok: true,
+            merge: MergeTree::new(),
         })
     }
 
@@ -653,27 +729,7 @@ impl<'r> ContentProbe<'r> {
     /// result is the base tree. None when `git merge-tree --write-tree`
     /// (git 2.38+) is unavailable.
     fn contained(&mut self, tip: Oid) -> Option<bool> {
-        if !self.merge_tree_ok {
-            return None;
-        }
-        let out = Command::new("git")
-            .args(["merge-tree", "--write-tree", &self.base_oid.to_string(), &tip.to_string()])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        match out.status.code() {
-            Some(0) => {
-                let tree = String::from_utf8_lossy(&out.stdout);
-                let tree = tree.lines().next().unwrap_or("").trim();
-                Some(tree == self.base_tree.id().to_string())
-            }
-            Some(1) => Some(false), // conflicts
-            _ => {
-                dbg_log!("git merge-tree --write-tree unavailable; contained check off");
-                self.merge_tree_ok = false;
-                None
-            }
-        }
+        self.merge.is_noop(self.base_oid, self.base_tree.id(), tip)
     }
 
     /// How much of merge-base..tip the base already has: an added line
@@ -781,6 +837,100 @@ impl<'r> ContentProbe<'r> {
             })
             .as_ref()
     }
+}
+
+/// `git merge-tree --write-tree` (git 2.38+), switched off after the
+/// first sign that it is unavailable.
+pub(crate) struct MergeTree {
+    ok: bool,
+    /// merge-tree runs so far, for the debug log.
+    pub calls: usize,
+}
+
+impl MergeTree {
+    pub fn new() -> Self {
+        Self { ok: true, calls: 0 }
+    }
+
+    /// True when merging `tip` into `base` leaves `base_tree` unchanged;
+    /// false on any difference or conflict; None when merge-tree is
+    /// unavailable.
+    pub fn is_noop(&mut self, base: Oid, base_tree: Oid, tip: Oid) -> Option<bool> {
+        if !self.ok {
+            return None;
+        }
+        self.calls += 1;
+        let out = Command::new("git")
+            .args(["merge-tree", "--write-tree", &base.to_string(), &tip.to_string()])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        match out.status.code() {
+            Some(0) => {
+                let tree = String::from_utf8_lossy(&out.stdout);
+                let tree = tree.lines().next().unwrap_or("").trim();
+                Some(tree == base_tree.to_string())
+            }
+            Some(1) => Some(false), // conflicts
+            _ => {
+                dbg_log!("git merge-tree --write-tree unavailable; content checks off");
+                self.ok = false;
+                None
+            }
+        }
+    }
+}
+
+impl MergeTree {
+    /// `is_noop` for many (base, base_tree, tip) merges through one
+    /// `git merge-tree --stdin` (git 2.40+), falling back to one process
+    /// per merge.
+    pub fn noop_many(&mut self, merges: &[(Oid, Oid, Oid)]) -> Vec<Option<bool>> {
+        if !self.ok || merges.is_empty() {
+            return vec![None; merges.len()];
+        }
+        if let Some(results) = merge_tree_stdin(merges) {
+            self.calls += merges.len();
+            return results.into_iter().map(Some).collect();
+        }
+        dbg_log!("git merge-tree --stdin unavailable; one process per merge");
+        merges.iter().map(|&(base, tree, tip)| self.is_noop(base, tree, tip)).collect()
+    }
+}
+
+fn merge_tree_stdin(merges: &[(Oid, Oid, Oid)]) -> Option<Vec<bool>> {
+    let mut child = Command::new("git")
+        .args(["merge-tree", "--stdin", "--write-tree", "--name-only", "--no-messages"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: String = merges.iter().map(|(base, _, tip)| format!("{base} {tip}\n")).collect();
+    let mut stdin = child.stdin.take()?;
+    // Written from a thread: the output may fill its pipe before the
+    // input is all in.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output().ok()?;
+    writer.join().ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // Per merge: status NUL tree NUL [conflicted path NUL]... NUL
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut fields = text.split('\0');
+    let mut results = Vec::with_capacity(merges.len());
+    for &(_, base_tree, _) in merges {
+        let status = fields.next()?;
+        let tree = fields.next()?;
+        for path in fields.by_ref() {
+            if path.is_empty() {
+                break;
+            }
+        }
+        results.push(status == "1" && tree == base_tree.to_string());
+    }
+    Some(results)
 }
 
 /// One `git branch --merged` call replaces a per-branch ancestry check;
@@ -960,7 +1110,7 @@ fn squashed_phase(
     Ok(())
 }
 
-fn commit_time(repo: &Repository, oid: Oid) -> i64 {
+pub(crate) fn commit_time(repo: &Repository, oid: Oid) -> i64 {
     repo.find_commit(oid)
         .map(|c| c.time().seconds())
         .unwrap_or(i64::MAX)
@@ -1046,7 +1196,7 @@ fn cli_diff_patchid(mb: Oid, tip: Oid) -> Option<Oid> {
     Oid::from_str(pid).ok()
 }
 
-fn short_oid(oid: Oid) -> String {
+pub(crate) fn short_oid(oid: Oid) -> String {
     oid.to_string().chars().take(7).collect()
 }
 

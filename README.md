@@ -34,6 +34,9 @@ prompt for which to delete.
 | `--no-squashed` | skip squashed-branch detection |
 | `--no-gone` | skip gone-branch detection |
 | `--no-contained` | skip contained detection |
+| `--no-landed` | skip landed detection |
+| `--no-github` | landed detection without GitHub: local proofs only |
+| `--github-limit <PRS>` | how many recently merged pull requests landed detection reads (default 100) |
 | `--superseded` | also flag branches squash-merged and then edited on main (heuristic, so opt-in) |
 | `--superseded-pct <PCT>` | share of changed lines that must be in main for `--superseded` (default 90) |
 | `--superseded-days <DAYS>` | minimum tip age for `--superseded` (default 3) |
@@ -102,7 +105,32 @@ code 1.
   `git merge-tree --write-tree` gives main's own tree. Catches branches
   whose work reached main some other way (a squash of a larger PR, a
   cherry-pick) as long as main has not edited those lines since.
-- **superseded** (only with `--superseded`) — squash-merged, then edited
+- **landed** — the branch's work reached main through another branch
+  or a merged pull request, even when it was cherry-picked, squashed
+  together with other work or stacked on another pull request. Typical
+  case: agent worktree branches that a head session cherry-picked onto a
+  feature branch and fixed on top. Every match is a proof about content,
+  never a match by name or topic; the JSON `evidence` says which:
+  - `ancestor` — the tip is an ancestor of the holder: an older state of
+    a branch proven squashed or contained, or of a merged pull request's
+    head. Deleting it loses nothing that deleting the holder would not.
+  - `content-head` — merging the tip into the holder's tip changes
+    nothing (`git merge-tree --write-tree`): all of its changes are there.
+  - `content-history` — the same, against a commit of a merged pull
+    request's own history: the pull request took the work and edited it
+    afterward, so not every line of it need be on main today. The commits
+    stay on GitHub under `refs/pull/<n>/head`.
+
+  Holders are local branches already proven squashed or contained, and,
+  when `gh` is installed and the remote is on GitHub, the pull requests
+  that `gh pr list --state merged` returns and that reached main: merged
+  into main, or into a branch whose own pull request then reached main
+  (each link checked by ancestry, so stacked pull requests are followed
+  to the end). Pull-request heads missing locally are fetched as objects
+  (`refs/pull/<n>/head`, no refs written) unless `--no-fetch` is given.
+  Without `gh`, without network or outside GitHub, landed detection keeps
+  its local proofs and says why in `--debug`.
+ — squash-merged, then edited
   on main. Every file the branch adds exists in main, at least
   `--superseded-pct` of its changed lines are in main's current version
   (an added line is found, a removed line is gone; lines shorter than four
@@ -111,7 +139,7 @@ code 1.
   which files. It is a heuristic: a branch whose PR was closed and redone
   elsewhere can pass it, so read the list before confirming.
 - **gone** — branch has an upstream configured, but the upstream ref no
-  longer exists.
+  longer exists, and none of the above proves its work is in main.
 - **abandoned** (only with `--abandoned`) — branch tip is older than the
   threshold. The summary shows how many unmerged commits it carries.
 
@@ -136,7 +164,8 @@ fresh one after a fetch), otherwise against local main.
       "age_days": 12,
       "ahead": null,
       "upstream": "gone",
-      "worktree": null
+      "worktree": null,
+      "evidence": null
     }
   ]
 }
@@ -145,6 +174,25 @@ fresh one after a fetch), otherwise against local main.
 `ahead` is the number of commits not reachable from main: `0` means safe
 by ancestry, `null` means not computed (`squashed` is already proven by
 patch-id equivalence). `upstream` is `tracked`, `gone`, or `none`.
+
+`evidence` is set for `landed` only:
+
+```json
+{
+  "via": "content-history",
+  "pr": 183,
+  "chain": [183, 181],
+  "branch": null,
+  "commit": "…full oid…"
+}
+```
+
+`via` is `ancestor`, `content-head` or `content-history` (see above).
+`pr` is the pull request holding the work and `chain` the pull requests
+from it to the one merged into main (`[183, 181]`: #183 merged into
+#181's branch, #181 into main); both are empty for a local proof, where
+`branch` names the local branch holding the work. `commit` is the commit
+that holds it.
 
 A `worktrees` array sits next to `candidates`, one object per stale
 worktree: `path`, `branch` (`null` when detached), `head`, `category`

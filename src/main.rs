@@ -1,6 +1,7 @@
 mod cli;
 mod debug;
 mod git;
+mod landed;
 mod ui;
 
 use anyhow::Result;
@@ -233,6 +234,11 @@ fn build_filter(args: &Args) -> Filter {
             min_pct: args.superseded_pct,
             min_days: args.superseded_days,
         }),
+        landed: (!args.no_landed).then_some(landed::LandedCfg {
+            github: !args.no_github,
+            github_limit: args.github_limit,
+            fetch: !args.no_fetch,
+        }),
         gone: !args.no_gone,
         abandoned: args.abandoned,
         abandoned_days: args.abandoned_days,
@@ -241,7 +247,13 @@ fn build_filter(args: &Args) -> Filter {
 }
 
 fn any_category(f: &Filter) -> bool {
-    f.merged || f.squashed || f.contained || f.superseded.is_some() || f.gone || f.abandoned
+    f.merged
+        || f.squashed
+        || f.contained
+        || f.landed.is_some()
+        || f.superseded.is_some()
+        || f.gone
+        || f.abandoned
 }
 
 /// One repository's scan in a recursive run.
