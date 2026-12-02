@@ -851,11 +851,17 @@ fn squashed_phase(
     }
 
     // One pass over main covers every job: patch-ids for oldest_mb..main.
-    let oldest_mb = jobs
-        .iter()
-        .map(|&(_, _, _, mb)| mb)
-        .min_by_key(|&mb| commit_time(repo, mb))
-        .expect("jobs is non-empty");
+    // Every merge-base is an ancestor of main, so their common ancestor
+    // starts a range that covers them all; commit times can tie or skew.
+    let mbs: Vec<Oid> = jobs.iter().map(|&(_, _, _, mb)| mb).collect();
+    let oldest_mb = match repo.merge_base_octopus(&mbs) {
+        Ok(oid) => oid,
+        Err(_) => mbs
+            .iter()
+            .copied()
+            .min_by_key(|&mb| commit_time(repo, mb))
+            .unwrap_or(main_oid),
+    };
 
     match cli_main_patchids(oldest_mb, main_oid, scan_limit) {
         Some(main_pids) => {
